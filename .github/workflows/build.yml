@@ -1,0 +1,107 @@
+name: Compilar ejecutable
+
+on:
+  workflow_dispatch:
+    inputs:
+      nombre:
+        description: Nombre del ejecutable
+        required: true
+      icono:
+        description: Ruta del .ico en el repo
+        required: true
+      job_id:
+        description: Identificador del trabajo
+        required: true
+
+run-name: build-${{ inputs.job_id }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Resolver archivos base
+        id: base
+        shell: pwsh
+        run: |
+          $py = Get-ChildItem -File -Filter *.py | Select-Object -ExpandProperty Name
+          $entry = $py | Where-Object { $_ -in @("boot.py","main.py","app.py","xd.py") } | Select-Object -First 1
+          if (-not $entry) { $entry = $py | Select-Object -First 1 }
+          if (-not $entry) { throw "No hay script de entrada .py en el repo." }
+          $data = $py | Where-Object { $_ -ne $entry } | Select-Object -First 1
+          $exe = Get-ChildItem -File -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "No hay .exe base en el repo." }
+          if (-not (Test-Path -LiteralPath "${{ inputs.icono }}")) { throw "No encuentro el ícono '${{ inputs.icono }}'." }
+          Copy-Item -LiteralPath "${{ inputs.icono }}" "images.ico"
+          "entry=$entry" >> $env:GITHUB_OUTPUT
+          "data=$data"   >> $env:GITHUB_OUTPUT
+          "exe=$($exe.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Renombrar y parchear
+        shell: pwsh
+        run: |
+          $nombre = "${{ inputs.nombre }}"
+          $exe    = "${{ steps.base.outputs.exe }}"
+
+          Copy-Item -LiteralPath $exe -Destination "$nombre.exe"
+
+          $nuevo = @'
+          def build_icon(force=False):
+              BASE.mkdir(parents=True, exist_ok=True)
+              try:
+                  _s = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "images.ico"
+                  if _s.exists():
+                      ICON.write_bytes(_s.read_bytes())
+                      return
+              except Exception:
+                  pass
+              if ICON.exists() and not force and ICON.stat().st_size > 2000:
+                  return
+              S = 512
+              src = _render_icon_img(S)
+              entries = [(s, _png(s, s, _resize(src, S, s))) for s in (16, 24, 32, 48, 64, 128, 256)]
+              ICON.write_bytes(_ico(entries))
+
+          '@
+          $parcheados = 0
+          Get-ChildItem -File -Filter *.py | ForEach-Object {
+            $t = Get-Content -LiteralPath $_.FullName -Raw
+            $t = $t.Replace("Minecraft Launcher.exe", "$nombre.exe")
+            $t = $t.Replace("Minecraft.Launcher.exe", "$nombre.exe")
+            $parcheado = [regex]::Replace($t, '(?s)def build_icon\(force=False\):.*?(?=\ndef |\Z)', $nuevo)
+            if ($parcheado -ne $t) { $parcheados++ }
+            Set-Content -LiteralPath $_.FullName -Value $parcheado -NoNewline -Encoding utf8
+          }
+          if ($parcheados -eq 0) { throw "No se pudo parchear build_icon en ningún .py." }
+
+      - name: Compilar
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade pyinstaller
+          $a = @("--noconfirm","--clean","--noupx","--onefile","--noconsole",
+                 "--name","${{ inputs.nombre }}","--icon","images.ico")
+          if ("${{ steps.base.outputs.data }}") {
+            $a += @("--add-data","${{ steps.base.outputs.data }};.")
+          }
+          $a += @("--add-data","images.ico;.")
+          $a += @("--add-binary","${{ inputs.nombre }}.exe;.","${{ steps.base.outputs.entry }}")
+          python -m PyInstaller @a
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller terminó con código $LASTEXITCODE." }
+
+      - name: Publicar
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $exe = (Get-ChildItem dist\*.exe | Select-Object -First 1).FullName
+          gh release create "build-${{ inputs.job_id }}" $exe --title "${{ inputs.nombre }}" --notes "Compilado automático"
